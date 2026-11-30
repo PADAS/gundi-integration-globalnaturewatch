@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from uuid import uuid4
 
+import psycopg
 import pytest
 
 from app.actions.patches_store import db, store
@@ -422,8 +423,10 @@ async def test_a_connection_reads_only_changes_for_patches_in_its_aoi(conn):
     await store.set_patch_aois(conn, in_mine.patch_id, {mine.aoi_id: 1.0})
     await store.set_patch_aois(conn, in_theirs.patch_id, {theirs.aoi_id: 1.0})
     await store.set_patch_aois(conn, in_both.patch_id, {mine.aoi_id: 1.0, theirs.aoi_id: 1.0})
-    for patch in (in_mine, in_theirs, in_both, in_none, in_mine):
-        await store.append_change(conn, DATASET, patch.patch_id, 1, ["created"])
+    for patch, version in (
+        (in_mine, 1), (in_theirs, 1), (in_both, 1), (in_none, 1), (in_mine, 2)
+    ):
+        await store.append_change(conn, DATASET, patch.patch_id, version, ["created"])
 
     read = store.read_changes_for_connection
     changes = await read(conn, mine.connection_id, DATASET, after_seq=0)
@@ -439,10 +442,42 @@ async def test_a_connection_reads_only_changes_for_patches_in_its_aoi(conn):
         conn, mine.connection_id, DATASET, after_seq=0, limit=2)] == [1, 3]
 
 
+async def test_a_connection_still_reads_changes_for_a_patch_it_delivered(conn):
+    mine, theirs = await add_aoi(conn), await add_aoi(conn)
+    patch = await store.insert_patch(conn, make_patch())
+    await store.set_patch_aois(conn, patch.patch_id, {mine.aoi_id: 1.0, theirs.aoi_id: 1.0})
+    await store.append_change(conn, DATASET, patch.patch_id, 1, ["created"])
+    await store.record_delivery(
+        conn, connection_id=mine.connection_id, patch_id=patch.patch_id,
+        gundi_event_id=uuid4(), delivered_version=1, er_status="active")
+
+    # The patch shrinks out of both AOIs. Only the connection that sent an
+    # event for it needs the change, to resolve that event.
+    await store.set_patch_aois(conn, patch.patch_id, {})
+    await store.append_change(conn, DATASET, patch.patch_id, 2, ["shrunk"])
+
+    read = store.read_changes_for_connection
+    assert [c.seq for c in await read(conn, mine.connection_id, DATASET, after_seq=1)] == [2]
+    assert await read(conn, theirs.connection_id, DATASET, after_seq=0) == []
+
+
+async def test_a_patch_takes_one_change_per_version(conn):
+    patch = await store.insert_patch(conn, make_patch())
+    async with conn.transaction():
+        await store.append_change(conn, DATASET, patch.patch_id, 1, ["created"])
+
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        async with conn.transaction():
+            await store.append_change(conn, DATASET, patch.patch_id, 1, ["created"])
+
+    # The refused append gave its number back.
+    assert await store.append_change(conn, DATASET, patch.patch_id, 2, ["grown"]) == 2
+
+
 # --- Delivery ---------------------------------------------------------------
 
 async def test_cursor_starts_at_zero_and_only_moves_forward(conn):
-    connection_id = uuid4()
+    connection_id = (await add_aoi(conn)).connection_id
     assert await store.get_cursor(conn, connection_id, DATASET) == 0
 
     await store.advance_cursor(conn, connection_id, DATASET, 7)
@@ -454,6 +489,29 @@ async def test_cursor_starts_at_zero_and_only_moves_forward(conn):
     # Cursors are per connection and per dataset.
     assert await store.get_cursor(conn, connection_id, "other_dataset") == 0
     assert await store.get_cursor(conn, uuid4(), DATASET) == 0
+
+
+async def test_a_cursor_needs_a_connection_with_an_aoi(conn):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        await store.advance_cursor(conn, uuid4(), DATASET, 1)
+
+
+async def test_deleting_an_aoi_resets_its_cursor_and_keeps_its_deliveries(conn):
+    aoi = await add_aoi(conn)
+    patch = await store.insert_patch(conn, make_patch())
+    await store.advance_cursor(conn, aoi.connection_id, DATASET, 7)
+    await store.record_delivery(
+        conn, connection_id=aoi.connection_id, patch_id=patch.patch_id,
+        gundi_event_id=uuid4(), delivered_version=1, er_status="active")
+
+    assert await store.delete_aoi(conn, aoi.connection_id)
+    await add_aoi(conn, connection_id=aoi.connection_id)
+
+    # The new AOI reads the feed from the start, and finds the events the
+    # connection already sent, so it updates them instead of creating more.
+    assert await store.get_cursor(conn, aoi.connection_id, DATASET) == 0
+    assert list(await store.get_deliveries(conn, aoi.connection_id, [patch.patch_id])) == [
+        patch.patch_id]
 
 
 async def test_record_delivery_keeps_the_event_id_and_the_newest_version(conn):

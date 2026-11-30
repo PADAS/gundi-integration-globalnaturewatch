@@ -54,5 +54,6 @@ async def connect(conninfo: Optional[str] = None) -> AsyncIterator[psycopg.Async
 
 
 def schema_sql(name: str = "0001_initial.sql") -> str:
-    """The text of one schema file. It must run inside a transaction."""
+    """The text of one schema file. Run it once, in one transaction, so a
+    failure part-way leaves nothing behind."""
     return (SQL_DIR / name).read_text()

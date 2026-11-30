@@ -1,6 +1,7 @@
 """The guarantees the schema itself makes, checked with plain SQL: its
 constraints, its cascades, and the gap-free, commit-ordered change feed."""
 import asyncio
+from dataclasses import replace
 from uuid import uuid4
 
 import psycopg
@@ -12,7 +13,8 @@ from .patch_store_fixtures import DATASET, add_aoi, make_patch
 
 pytestmark = pytest.mark.asyncio
 
-APPEND = "SELECT gnw_patches.append_patch_change(%s, %s, 1, ARRAY['created'])"
+# Arguments: dataset, patch id, patch version.
+APPEND = "SELECT gnw_patches.append_patch_change(%s, %s, %s, ARRAY['created'])"
 
 
 async def _seqs(conn, dataset=DATASET):
@@ -22,8 +24,8 @@ async def _seqs(conn, dataset=DATASET):
     return [row[0] for row in await cur.fetchall()]
 
 
-async def _stored_patch(conn):
-    patch = await store.insert_patch(conn, make_patch())
+async def _stored_patch(conn, dataset=DATASET):
+    patch = await store.insert_patch(conn, make_patch(dataset=dataset))
     await conn.commit()
     return patch.patch_id
 
@@ -34,6 +36,9 @@ async def _stored_patch(conn):
     {"min_row": 5, "max_row": 4},
     {"min_col": 5, "max_col": 4},
     {"pixel_count": -1},
+    {"area_m2": -1.0},
+    {"driver_share": 1.5},
+    {"version": 0},
 ])
 async def test_patch_constraints_reject_bad_rows(conn, overrides):
     with pytest.raises(psycopg.errors.CheckViolation):
@@ -53,6 +58,58 @@ async def test_only_a_merged_patch_may_point_at_a_survivor(conn):
     await store.insert_patch(conn, make_patch(status="merged", merged_into=survivor.patch_id))
     with pytest.raises(psycopg.errors.CheckViolation):
         await store.insert_patch(conn, make_patch(status="open", merged_into=survivor.patch_id))
+
+
+async def test_a_patch_cannot_merge_into_itself(conn):
+    patch = make_patch(status="merged")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        await store.insert_patch(conn, replace(patch, merged_into=patch.patch_id))
+
+
+async def test_a_pixel_and_a_change_stay_in_their_patchs_dataset(conn):
+    patch_id = await _stored_patch(conn)
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        await conn.execute(
+            "INSERT INTO gnw_patches.patch_pixel VALUES (%s, 1, 1, '2026-11-01', 2, NULL, %s)",
+            ("other_dataset", patch_id),
+        )
+    await conn.rollback()
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        await conn.execute(APPEND, ("other_dataset", patch_id, 1))
+
+
+@pytest.mark.parametrize("kinds", ["{}", "{created,exploded}"])
+async def test_change_kinds_are_checked_by_the_database(conn, kinds):
+    patch_id = await _stored_patch(conn)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        await conn.execute(
+            "SELECT gnw_patches.append_patch_change(%s, %s, 1, %s::text[])",
+            (DATASET, patch_id, kinds),
+        )
+
+
+async def test_a_gundi_event_stands_for_one_delivery(conn):
+    patch_id, event_id = await _stored_patch(conn), uuid4()
+    insert = "INSERT INTO gnw_patches.delivery VALUES (%s, %s, %s, 1, 'active')"
+    await conn.execute(insert, (uuid4(), patch_id, event_id))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        await conn.execute(insert, (uuid4(), patch_id, event_id))
+
+
+async def test_the_schema_file_creates_nothing_outside_its_schema(store_url):
+    # Without a transaction around it, as `psql -f` would run it.
+    async with await psycopg.AsyncConnection.connect(store_url, autocommit=True) as c:
+        await c.execute("DROP SCHEMA gnw_patches CASCADE")
+        await c.execute(db.schema_sql())
+        cur = await c.execute(
+            """
+            SELECT n.nspname, count(*) FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+            GROUP BY 1
+            """
+        )
+        assert await cur.fetchall() == [("gnw_patches", 10)]
 
 
 async def test_a_pixel_must_belong_to_a_stored_patch(conn):
@@ -82,9 +139,10 @@ async def test_a_connection_has_one_aoi(conn):
 
 async def test_feed_numbers_each_dataset_from_one(conn):
     patch_id = await _stored_patch(conn)
-    for _ in range(3):
-        await conn.execute(APPEND, (DATASET, patch_id))
-    await conn.execute(APPEND, ("other_dataset", patch_id))
+    other_id = await _stored_patch(conn, "other_dataset")
+    for version in (1, 2, 3):
+        await conn.execute(APPEND, (DATASET, patch_id, version))
+    await conn.execute(APPEND, ("other_dataset", other_id, 1))
     await conn.commit()
 
     assert await _seqs(conn) == [1, 2, 3]
@@ -93,11 +151,11 @@ async def test_feed_numbers_each_dataset_from_one(conn):
 
 async def test_a_rolled_back_append_leaves_no_gap(conn):
     patch_id = await _stored_patch(conn)
-    await conn.execute(APPEND, (DATASET, patch_id))
+    await conn.execute(APPEND, (DATASET, patch_id, 1))
     await conn.commit()
-    await conn.execute(APPEND, (DATASET, patch_id))
+    await conn.execute(APPEND, (DATASET, patch_id, 2))
     await conn.rollback()
-    await conn.execute(APPEND, (DATASET, patch_id))
+    await conn.execute(APPEND, (DATASET, patch_id, 2))
     await conn.commit()
 
     assert await _seqs(conn) == [1, 2]
@@ -110,7 +168,7 @@ async def test_parallel_writers_leave_no_gaps(conn, store_url):
     async def writer(number):
         async with db.connect(store_url) as c:
             for attempt in range(appends_each):
-                await c.execute(APPEND, (DATASET, patch_id))
+                await c.execute(APPEND, (DATASET, patch_id, number * appends_each + attempt + 1))
                 # Every third transaction fails after taking its number.
                 if (number + attempt) % 3 == 0:
                     await c.rollback()
@@ -130,11 +188,11 @@ async def test_a_second_writer_waits_so_seq_order_is_commit_order(conn, store_ur
     patch_id = await _stored_patch(conn)
 
     async with db.connect(store_url) as first, db.connect(store_url) as second:
-        cur = await first.execute(APPEND, (DATASET, patch_id))
+        cur = await first.execute(APPEND, (DATASET, patch_id, 1))
         assert (await cur.fetchone())[0] == 1
 
         async def append_second():
-            cur = await second.execute(APPEND, (DATASET, patch_id))
+            cur = await second.execute(APPEND, (DATASET, patch_id, 2))
             seq = (await cur.fetchone())[0]
             await second.commit()
             return seq
@@ -154,10 +212,11 @@ async def test_a_second_writer_waits_so_seq_order_is_commit_order(conn, store_ur
 
 async def test_writers_to_different_datasets_do_not_wait(conn, store_url):
     patch_id = await _stored_patch(conn)
+    other_id = await _stored_patch(conn, "other_dataset")
 
     async with db.connect(store_url) as first, db.connect(store_url) as second:
-        await first.execute(APPEND, (DATASET, patch_id))
-        await asyncio.wait_for(second.execute(APPEND, ("other_dataset", patch_id)), timeout=5)
+        await first.execute(APPEND, (DATASET, patch_id, 1))
+        await asyncio.wait_for(second.execute(APPEND, ("other_dataset", other_id, 1)), timeout=5)
         await second.commit()
         await first.commit()
 
