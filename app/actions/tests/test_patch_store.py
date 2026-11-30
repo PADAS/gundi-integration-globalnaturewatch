@@ -1,4 +1,5 @@
 """The store's query functions, against a real PostgreSQL database."""
+import asyncio
 from dataclasses import replace
 from datetime import date, timedelta
 from uuid import uuid4
@@ -9,7 +10,7 @@ import pytest
 from app.actions.patches_store import db, store
 from app.actions.patches_store.models import BBox, Pixel
 
-from .patch_store_fixtures import DATASET, NOW, SQUARE, add_aoi, make_patch
+from .patch_store_fixtures import DATASET, NOW, SQUARE, add_aoi, fill_feed, make_patch
 
 pytestmark = pytest.mark.asyncio
 
@@ -24,12 +25,40 @@ async def test_conninfo_needs_a_host(mocker):
 
 async def test_conninfo_is_built_from_settings(mocker):
     mocker.patch("app.settings.GNW_PATCHES_DB_HOST", "10.1.2.3")
+    mocker.patch("app.settings.GNW_PATCHES_DB_NAME", "store")
+    mocker.patch("app.settings.GNW_PATCHES_DB_USER", "runner")
     mocker.patch("app.settings.GNW_PATCHES_DB_PASSWORD", "p w'd")
+    mocker.patch("app.settings.GNW_PATCHES_DB_SSLMODE", "require")
     conninfo = db.conninfo_from_settings()
     assert "host=10.1.2.3" in conninfo
-    assert "dbname=gnw_patches" in conninfo
-    assert "user=gnw_patches" in conninfo
+    assert "dbname=store" in conninfo
+    assert "user=runner" in conninfo
+    assert "sslmode=require" in conninfo
     assert r"password='p w\'d'" in conninfo
+
+
+async def test_a_store_session_has_the_configured_time_limits(mocker, store_url):
+    mocker.patch("app.settings.GNW_PATCHES_DB_LOCK_TIMEOUT", 7)
+    mocker.patch("app.settings.GNW_PATCHES_DB_STATEMENT_TIMEOUT", 0)
+    async with db.connect(store_url) as c:
+        shown = {}
+        for name in ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout"):
+            shown[name] = (await (await c.execute(f"SHOW {name}")).fetchone())[0]
+    assert shown == {
+        "lock_timeout": "7s", "statement_timeout": "0",
+        "idle_in_transaction_session_timeout": "5min",
+    }
+
+
+async def test_a_writer_stuck_behind_the_feed_lock_gives_up(mocker, conn, store_url):
+    mocker.patch("app.settings.GNW_PATCHES_DB_LOCK_TIMEOUT", 1)
+    patch = await store.insert_patch(conn, make_patch())
+    await conn.commit()
+    await store.append_change(conn, DATASET, patch.patch_id, 1, ["created"])   # not committed
+
+    async with db.connect(store_url) as waiting:
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            await store.append_change(waiting, DATASET, patch.patch_id, 2, ["grown"])
 
 
 async def test_work_outside_a_committed_transaction_is_discarded(store_url):
@@ -123,6 +152,12 @@ async def test_claim_tile_takes_the_most_overdue_watched_tile(conn):
     await store.set_aoi_tiles(conn, aoi.aoi_id, DATASET, [])
 
 
+async def test_marking_an_unwatched_tile_is_an_error(conn):
+    with pytest.raises(store.TileNotWatched):
+        await store.mark_tile_curated(
+            conn, DATASET, "99N_999E", watermark_date=None, curated_at=NOW)
+
+
 async def test_claim_tile_ignores_tiles_no_aoi_watches(conn):
     aoi = await add_aoi(conn, tiles=("A",))
     await store.set_aoi_tiles(conn, aoi.aoi_id, DATASET, [])
@@ -202,11 +237,30 @@ async def test_update_patch_writes_state_but_not_identity(conn):
     assert await store.get_patch(conn, stored.patch_id) == expected
 
 
+async def test_of_two_writers_from_one_version_the_second_is_refused(conn, store_url):
+    stored = await store.insert_patch(conn, make_patch(version=3))
+    await conn.commit()
+
+    async with db.connect(store_url) as first, db.connect(store_url) as second:
+        await store.update_patch(first, replace(stored, version=4, pixel_count=10))
+        racing = asyncio.ensure_future(
+            store.update_patch(second, replace(stored, version=4, pixel_count=20)))
+        await asyncio.sleep(0.2)
+        assert not racing.done()            # waiting on the first writer's row
+        await first.commit()
+        with pytest.raises(store.PatchNotUpdated):
+            await asyncio.wait_for(racing, timeout=5)
+
+    assert (await store.get_patch(conn, stored.patch_id)).pixel_count == 10
+
+
 async def test_update_patch_refuses_an_older_version_or_a_missing_patch(conn):
     stored = await store.insert_patch(conn, make_patch(version=5))
 
     with pytest.raises(store.PatchNotUpdated):
         await store.update_patch(conn, replace(stored, version=4, pixel_count=99))
+    with pytest.raises(store.PatchNotUpdated):
+        await store.update_patch(conn, replace(stored, pixel_count=99))   # same version
     with pytest.raises(store.PatchNotUpdated):
         await store.update_patch(conn, make_patch())
 
@@ -478,6 +532,7 @@ async def test_a_patch_takes_one_change_per_version(conn):
 
 async def test_cursor_starts_at_zero_and_only_moves_forward(conn):
     connection_id = (await add_aoi(conn)).connection_id
+    await fill_feed(conn, 9)
     assert await store.get_cursor(conn, connection_id, DATASET) == 0
 
     await store.advance_cursor(conn, connection_id, DATASET, 7)
@@ -492,13 +547,43 @@ async def test_cursor_starts_at_zero_and_only_moves_forward(conn):
 
 
 async def test_a_cursor_needs_a_connection_with_an_aoi(conn):
+    await fill_feed(conn, 1)
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
         await store.advance_cursor(conn, uuid4(), DATASET, 1)
+
+
+async def test_a_cursor_cannot_pass_the_head_of_its_feed(conn):
+    connection_id = (await add_aoi(conn)).connection_id
+    with pytest.raises(ValueError):
+        await store.advance_cursor(conn, connection_id, DATASET, 1)   # empty feed
+
+    await fill_feed(conn, 3)
+    await fill_feed(conn, 8, dataset="other_dataset")
+    await store.advance_cursor(conn, connection_id, DATASET, 3)
+    with pytest.raises(ValueError):
+        await store.advance_cursor(conn, connection_id, DATASET, 4)
+    assert await store.get_cursor(conn, connection_id, DATASET) == 3
+
+
+async def test_reset_cursors_sends_a_connection_back_to_the_start(conn):
+    mine, theirs = await add_aoi(conn), await add_aoi(conn)
+    await fill_feed(conn, 3)
+    await fill_feed(conn, 2, dataset="other_dataset")
+    await store.advance_cursor(conn, mine.connection_id, DATASET, 3)
+    await store.advance_cursor(conn, mine.connection_id, "other_dataset", 2)
+    await store.advance_cursor(conn, theirs.connection_id, DATASET, 3)
+
+    assert await store.reset_cursors(conn, mine.connection_id) == 2
+
+    assert await store.get_cursor(conn, mine.connection_id, DATASET) == 0
+    assert await store.get_cursor(conn, mine.connection_id, "other_dataset") == 0
+    assert await store.get_cursor(conn, theirs.connection_id, DATASET) == 3
 
 
 async def test_deleting_an_aoi_resets_its_cursor_and_keeps_its_deliveries(conn):
     aoi = await add_aoi(conn)
     patch = await store.insert_patch(conn, make_patch())
+    await fill_feed(conn, 7)
     await store.advance_cursor(conn, aoi.connection_id, DATASET, 7)
     await store.record_delivery(
         conn, connection_id=aoi.connection_id, patch_id=patch.patch_id,
@@ -519,13 +604,27 @@ async def test_record_delivery_keeps_the_event_id_and_the_newest_version(conn):
     patch = await store.insert_patch(conn, make_patch())
     record = dict(connection_id=connection_id, patch_id=patch.patch_id)
 
-    assert await store.record_delivery(
+    first = await store.record_delivery(
         conn, gundi_event_id=event_id, delivered_version=2, er_status="active", **record)
-    assert await store.record_delivery(
+    assert (first.gundi_event_id, first.delivered_version) == (event_id, 2)
+
+    # A second run that created its own event is handed the first one back,
+    # which is how it learns its event is a duplicate.
+    duplicate = await store.record_delivery(
         conn, gundi_event_id=uuid4(), delivered_version=4, er_status="resolved", **record)
+    assert (duplicate.gundi_event_id, duplicate.delivered_version) == (event_id, 4)
+
     # A retry of an older delivery changes nothing.
-    assert not await store.record_delivery(
+    stale = await store.record_delivery(
         conn, gundi_event_id=event_id, delivered_version=3, er_status="active", **record)
+    assert (stale.delivered_version, stale.er_status) == (4, "resolved")
+
+    # The same version again is recorded: a status can change without one.
+    again = await store.record_delivery(
+        conn, gundi_event_id=event_id, delivered_version=4, er_status="active", **record)
+    assert again.er_status == "active"
+    await store.record_delivery(
+        conn, gundi_event_id=event_id, delivered_version=4, er_status="resolved", **record)
 
     delivery = (await store.get_deliveries(conn, connection_id, [patch.patch_id]))[patch.patch_id]
     assert delivery.gundi_event_id == event_id

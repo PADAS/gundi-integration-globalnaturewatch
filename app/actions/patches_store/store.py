@@ -30,7 +30,11 @@ ER_STATUSES = frozenset({"active", "resolved"})
 
 class PatchNotUpdated(Exception):
     """An update matched no row: the patch is missing, or the stored patch
-    already has a higher version than the one being written."""
+    is already at the version being written or a higher one."""
+
+
+class TileNotWatched(LookupError):
+    """The tile is not registered in `watched_tile`."""
 
 
 async def _fetch_all(conn: AsyncConnection, row_type, query: str, params: Sequence[Any]) -> list:
@@ -59,7 +63,11 @@ async def upsert_aoi(
     resolved_at: datetime,
 ) -> Aoi:
     """Store a connection's AOI, replacing the geometry it had before.
-    A connection keeps the same `aoi_id` for life."""
+    A connection keeps the same `aoi_id` until its AOI is deleted.
+
+    New geometry can take in patches that were announced long ago. After
+    linking them with `set_patch_aois`, call `reset_cursors` in the same
+    transaction, or the connection never hears of them."""
     return await _fetch_one(
         conn, Aoi,
         f"""
@@ -191,8 +199,9 @@ async def mark_tile_curated(
     curated_at: datetime,
 ) -> None:
     """Record a finished curation run. The watermark never moves backwards;
-    None (a run that saw no pixels) leaves it where it was."""
-    await conn.execute(
+    None (a run that saw no pixels) leaves it where it was.
+    Raises TileNotWatched for a tile that is not registered."""
+    cur = await conn.execute(
         """
         UPDATE gnw_patches.watched_tile
         SET curated_at = %s,
@@ -201,6 +210,8 @@ async def mark_tile_curated(
         """,
         (curated_at, watermark_date, dataset, tile_id),
     )
+    if cur.rowcount == 0:
+        raise TileNotWatched(f"Tile {tile_id} of {dataset} is not watched")
 
 
 # --- Patches ----------------------------------------------------------------
@@ -253,8 +264,10 @@ async def update_patch(conn: AsyncConnection, patch: Patch) -> None:
     """Write a patch's current state over the stored row.
 
     Identity, seed, tile and creation order are fixed at insert and are not
-    written. Raises PatchNotUpdated if the patch is not stored, or is stored
-    at a higher version: versions only ever increase.
+    written. Every write must raise the version: PatchNotUpdated is raised
+    if the patch is not stored, or is stored at this version or a higher one.
+    So of two writers that read the same version and each add one, the second
+    fails instead of overwriting the first.
     """
     cur = await conn.execute(
         """
@@ -266,7 +279,7 @@ async def update_patch(conn: AsyncConnection, patch: Patch) -> None:
             driver = %s, driver_share = %s, driver_coverage = %s,
             drivers_version = %s, driver_source = %s,
             version = %s
-        WHERE patch_id = %s AND version <= %s
+        WHERE patch_id = %s AND version < %s
         """,
         (
             patch.status, patch.merged_into,
@@ -282,7 +295,7 @@ async def update_patch(conn: AsyncConnection, patch: Patch) -> None:
     )
     if cur.rowcount == 0:
         raise PatchNotUpdated(
-            f"Patch {patch.patch_id} is not stored, or is stored above version {patch.version}"
+            f"Patch {patch.patch_id} is not stored, or is already at version {patch.version} or above"
         )
 
 
@@ -353,7 +366,9 @@ async def put_pixels(
     A pixel whose alert date moved is a different row: delete the old one.
     `pixels` must not hold the same cell and date twice.
     """
-    px = list(pixels)
+    # Key order, so two writers with overlapping pixels lock rows in the same
+    # order and cannot deadlock on them.
+    px = sorted(pixels, key=lambda p: (p.cell_row, p.cell_col, p.alert_date))
     if not px:
         return
     await conn.execute(
@@ -446,7 +461,12 @@ async def set_patch_aois(
 ) -> None:
     """Make the given AOIs, each with the patch area inside it, the complete
     set of AOIs this patch belongs to. This decides which connections are
-    told about the patch."""
+    told about the patch.
+
+    A connection only learns of a patch from a change that comes after its
+    cursor. When a patch gains an AOI, append a change for the patch in the
+    same transaction; when an AOI's own geometry changed, call `reset_cursors`
+    for its connection instead."""
     aoi_ids = list(in_aoi_area_m2)
     await conn.execute(
         "DELETE FROM gnw_patches.aoi_patch WHERE patch_id = %s AND aoi_id <> ALL(%s::uuid[])",
@@ -500,6 +520,9 @@ async def append_change(
 
     This takes the dataset's feed lock until the transaction ends, so other
     writers to the same dataset wait: append last, then commit promptly.
+    A transaction with several changes should write every patch and pixel
+    row first and make its appends together at the end. A writer that
+    appends and then waits on a row can deadlock with another and be aborted.
     """
     unknown = set(kinds) - CHANGE_KINDS
     if unknown or not kinds:
@@ -589,16 +612,35 @@ async def get_cursor(conn: AsyncConnection, connection_id: UUID, dataset: str) -
 
 
 async def advance_cursor(conn: AsyncConnection, connection_id: UUID, dataset: str, seq: int) -> None:
-    """Move the connection's cursor forward to `seq`. It never moves back."""
-    await conn.execute(
+    """Move the connection's cursor forward to `seq`. It never moves back.
+
+    Raises ValueError for a seq beyond the feed's head: a cursor placed there
+    would skip changes that have not been written yet, for good.
+    """
+    cur = await conn.execute(
         """
         INSERT INTO gnw_patches.delivery_cursor AS dc (connection_id, dataset, last_seq)
-        VALUES (%s, %s, %s)
+        SELECT %s, %s, %s
+        WHERE %s <= COALESCE(
+            (SELECT last_seq FROM gnw_patches.patch_change_head WHERE dataset = %s), 0)
         ON CONFLICT (connection_id, dataset) DO UPDATE
         SET last_seq = GREATEST(dc.last_seq, EXCLUDED.last_seq)
         """,
-        (connection_id, dataset, seq),
+        (connection_id, dataset, seq, seq, dataset),
     )
+    if cur.rowcount == 0:
+        raise ValueError(f"Cursor seq {seq} is beyond the head of the {dataset} feed")
+
+
+async def reset_cursors(conn: AsyncConnection, connection_id: UUID) -> int:
+    """Send the connection back to the start of every feed; returns how many
+    cursors were removed. For when its AOI takes in patches announced before
+    now. Its deliveries stay, so on the next run it updates the events it has
+    already sent and creates only the missing ones."""
+    cur = await conn.execute(
+        "DELETE FROM gnw_patches.delivery_cursor WHERE connection_id = %s", (connection_id,)
+    )
+    return cur.rowcount
 
 
 _DELIVERY_COLS = "connection_id, patch_id, gundi_event_id, delivered_version, er_status, delivered_at"
@@ -630,16 +672,20 @@ async def record_delivery(
     gundi_event_id: UUID,
     delivered_version: int,
     er_status: str,
-) -> bool:
-    """Record that Gundi accepted an event for this patch at this version.
+) -> Delivery:
+    """Record that Gundi accepted an event for this patch at this version,
+    and return the delivery as it is now stored.
 
-    The Gundi event ID is fixed by the first delivery and never replaced.
-    Returns False, changing nothing, when a higher version is already
-    recorded, so a retried older delivery cannot roll the record back.
+    The Gundi event ID is fixed by the first delivery and never replaced. If
+    the returned `gundi_event_id` is not the one passed in, another run got
+    there first and the caller's event is a duplicate to clean up.
+    A lower version than the one recorded changes nothing, so a retried
+    older delivery cannot roll the record back: the returned
+    `delivered_version` is then higher than the one passed in.
     """
     if er_status not in ER_STATUSES:
         raise ValueError(f"er_status must be one of {sorted(ER_STATUSES)}, got {er_status!r}")
-    cur = await conn.execute(
+    await conn.execute(
         """
         INSERT INTO gnw_patches.delivery AS d
             (connection_id, patch_id, gundi_event_id, delivered_version, er_status)
@@ -652,4 +698,11 @@ async def record_delivery(
         """,
         (connection_id, patch_id, gundi_event_id, delivered_version, er_status),
     )
-    return cur.rowcount > 0
+    return await _fetch_one(
+        conn, Delivery,
+        f"""
+        SELECT {_DELIVERY_COLS} FROM gnw_patches.delivery
+        WHERE connection_id = %s AND patch_id = %s
+        """,
+        (connection_id, patch_id),
+    )

@@ -1,6 +1,7 @@
 """The guarantees the schema itself makes, checked with plain SQL: its
 constraints, its cascades, and the gap-free, commit-ordered change feed."""
 import asyncio
+import re
 from dataclasses import replace
 from uuid import uuid4
 
@@ -96,20 +97,59 @@ async def test_a_gundi_event_stands_for_one_delivery(conn):
         await conn.execute(insert, (uuid4(), patch_id, event_id))
 
 
+def _statements(sql):
+    """The file's statements one by one. A semicolon ends a statement unless
+    it is inside the function body, between the two `$$`."""
+    statements, current = [], []
+    for line in sql.splitlines():
+        current.append(line)
+        inside_body = "\n".join(current).count("$$") % 2 == 1
+        if line.rstrip().endswith(";") and not inside_body:
+            statements.append("\n".join(current))
+            current = []
+    return statements
+
+
 async def test_the_schema_file_creates_nothing_outside_its_schema(store_url):
-    # Without a transaction around it, as `psql -f` would run it.
+    relations_elsewhere = """
+        SELECT n.nspname, c.relname FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname NOT IN ('gnw_patches', 'pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%%'
+        ORDER BY 1, 2
+    """
+    statements = _statements(db.schema_sql())
+    assert len(statements) > 10
+
+    # Each statement in its own transaction, as `psql -f` sends them.
     async with await psycopg.AsyncConnection.connect(store_url, autocommit=True) as c:
         await c.execute("DROP SCHEMA gnw_patches CASCADE")
-        await c.execute(db.schema_sql())
+        before = await (await c.execute(relations_elsewhere)).fetchall()
+        for statement in statements:
+            await c.execute(statement)
+
+        assert await (await c.execute(relations_elsewhere)).fetchall() == before
         cur = await c.execute(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'gnw_patches'")
+        assert (await cur.fetchone())[0] == 10
+
+
+async def test_the_database_accepts_exactly_the_kinds_and_statuses_the_store_does(conn):
+    # The lists live twice, in store.py and in the schema's CHECKs.
+    async def listed(table, column):
+        cur = await conn.execute(
             """
-            SELECT n.nspname, count(*) FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-            GROUP BY 1
-            """
+            SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+            WHERE c.conrelid = %s::regclass AND c.contype = 'c'
+              AND pg_get_constraintdef(c.oid) LIKE %s
+            """,
+            (f"gnw_patches.{table}", f"%{column}%"),
         )
-        assert await cur.fetchall() == [("gnw_patches", 10)]
+        (definition,) = await cur.fetchone()
+        return set(re.findall(r"'(\w+)'::text", definition))
+
+    assert await listed("patch_change", "kinds") == set(store.CHANGE_KINDS)
+    assert await listed("delivery", "er_status") == set(store.ER_STATUSES)
 
 
 async def test_a_pixel_must_belong_to_a_stored_patch(conn):
