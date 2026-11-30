@@ -6,12 +6,14 @@ the run so these tests cannot go quiet unnoticed.
 
 Every test gets a freshly created schema. The schema is dropped, not rolled
 back, because the locking tests need several connections that really commit.
-Point the URL at a scratch database only.
+Point the URL at a scratch database only. One whose name does not end in
+`_test` is refused.
 """
 import os
 
 import pytest
 import pytest_asyncio
+from psycopg.conninfo import conninfo_to_dict
 
 from app.actions.patches_store import db
 
@@ -26,8 +28,17 @@ async def store_url():
         if os.environ.get("CI"):
             pytest.fail(f"{TEST_DB_URL_VAR} is not set: the patch store tests must run in CI.")
         pytest.skip(f"{TEST_DB_URL_VAR} is not set")
+    # The next statement destroys the store in whatever database this names.
+    dbname = conninfo_to_dict(url).get("dbname") or ""
+    if not dbname.endswith("_test"):
+        pytest.fail(
+            f"{TEST_DB_URL_VAR} names database {dbname!r}. These tests drop the patch "
+            "store, so they only run against a database whose name ends in _test."
+        )
     async with db.connect(url) as conn:
         async with conn.transaction():
+            # Fail, not hang, if a connection leaked by an earlier test holds a lock.
+            await conn.execute("SET LOCAL lock_timeout = '10s'")
             await conn.execute("DROP SCHEMA IF EXISTS gnw_patches CASCADE")
             await conn.execute(db.schema_sql())
     return url

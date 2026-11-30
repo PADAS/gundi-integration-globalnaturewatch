@@ -21,3 +21,11 @@ GNW_PATCHES_DB_NAME = env.str("GNW_PATCHES_DB_NAME", "gnw_patches")
 GNW_PATCHES_DB_USER = env.str("GNW_PATCHES_DB_USER", "gnw_patches")
 GNW_PATCHES_DB_PASSWORD = env.str("GNW_PATCHES_DB_PASSWORD", None)
 GNW_PATCHES_DB_CONNECT_TIMEOUT = env.int("GNW_PATCHES_DB_CONNECT_TIMEOUT", 10)
+GNW_PATCHES_DB_SSLMODE = env.str("GNW_PATCHES_DB_SSLMODE", "require")
+# Session limits, in seconds; 0 = no limit. Store locks are held until commit,
+# so these bound how long one stalled worker can hold up the others.
+GNW_PATCHES_DB_LOCK_TIMEOUT = env.int("GNW_PATCHES_DB_LOCK_TIMEOUT", 30)
+GNW_PATCHES_DB_STATEMENT_TIMEOUT = env.int("GNW_PATCHES_DB_STATEMENT_TIMEOUT", 120)
+GNW_PATCHES_DB_IDLE_IN_TRANSACTION_TIMEOUT = env.int(
+    "GNW_PATCHES_DB_IDLE_IN_TRANSACTION_TIMEOUT", 300
+)

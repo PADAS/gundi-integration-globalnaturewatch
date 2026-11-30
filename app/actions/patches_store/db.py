@@ -19,8 +19,22 @@ class PatchStoreNotConfigured(RuntimeError):
     """The runner has no patch store settings."""
 
 
+def session_options() -> str:
+    """Server settings for a store session, as a libpq `options` value.
+    A limit of 0 is PostgreSQL's "no limit"."""
+    from app import settings
+
+    limits = {
+        "lock_timeout": settings.GNW_PATCHES_DB_LOCK_TIMEOUT,
+        "statement_timeout": settings.GNW_PATCHES_DB_STATEMENT_TIMEOUT,
+        "idle_in_transaction_session_timeout": settings.GNW_PATCHES_DB_IDLE_IN_TRANSACTION_TIMEOUT,
+    }
+    return " ".join(f"-c {name}={int(seconds)}s" for name, seconds in limits.items())
+
+
 def conninfo_from_settings() -> str:
-    """Connection string built from the GNW_PATCHES_DB_* settings."""
+    """Connection string built from the GNW_PATCHES_DB_* settings.
+    It contains the password: never log it."""
     from app import settings
 
     if not settings.GNW_PATCHES_DB_HOST:
@@ -34,6 +48,7 @@ def conninfo_from_settings() -> str:
         user=settings.GNW_PATCHES_DB_USER,
         password=settings.GNW_PATCHES_DB_PASSWORD,
         connect_timeout=settings.GNW_PATCHES_DB_CONNECT_TIMEOUT,
+        sslmode=settings.GNW_PATCHES_DB_SSLMODE,
         application_name="gnw-patches",
     )
 
@@ -45,8 +60,14 @@ async def connect(conninfo: Optional[str] = None) -> AsyncIterator[psycopg.Async
     The connection is not in autocommit mode. Wrap each unit of work in
     `async with conn.transaction():` so it commits or rolls back as a whole;
     work left outside one is rolled back when the connection closes.
+
+    The session gets the GNW_PATCHES_DB_*_TIMEOUT limits. Locks here are held
+    until commit, so without them one stalled worker would block every other
+    writer to its dataset for as long as it stayed stalled.
     """
-    conn = await psycopg.AsyncConnection.connect(conninfo or conninfo_from_settings())
+    conn = await psycopg.AsyncConnection.connect(
+        conninfo or conninfo_from_settings(), options=session_options()
+    )
     try:
         yield conn
     finally:

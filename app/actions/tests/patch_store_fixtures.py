@@ -25,6 +25,14 @@ def make_patch(**overrides) -> Patch:
     return Patch(**values)
 
 
+async def fill_feed(conn, changes: int, dataset=DATASET):
+    """Put `changes` changes in the dataset's feed, all for one new patch."""
+    patch = await store.insert_patch(conn, make_patch(dataset=dataset))
+    for version in range(1, changes + 1):
+        await store.append_change(conn, dataset, patch.patch_id, version, ["grown"])
+    return patch
+
+
 async def add_aoi(conn, connection_id=None, tiles=("10N_010E",)):
     aoi = await store.upsert_aoi(
         conn, connection_id=connection_id or uuid4(), geojson=SQUARE,
