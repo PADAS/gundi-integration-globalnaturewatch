@@ -12,3 +12,10 @@ respx~=0.22.0
 # Driver for the patch store (app/actions/patches_store). [binary] bundles libpq,
 # so the image needs no system packages for it.
 psycopg[binary]~=3.2
+# Migrations for the patch store (app/actions/patches_store/migrations).
+alembic~=1.14
+sqlalchemy~=2.0
+# SQLAlchemy needs greenlet on Linux x86_64 and aarch64 but not on Apple
+# Silicon, so a lock compiled on a Mac leaves it out and the image would
+# install it unpinned. Declared here so it is locked wherever this is compiled.
+greenlet~=3.0
