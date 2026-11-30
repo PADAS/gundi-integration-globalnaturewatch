@@ -84,8 +84,11 @@ async def get_aoi(conn: AsyncConnection, connection_id: UUID) -> Optional[Aoi]:
 
 
 async def delete_aoi(conn: AsyncConnection, connection_id: UUID) -> bool:
-    """Remove a connection's AOI with its tile and patch links. The tiles
-    themselves stay, so their watermarks survive if another AOI returns."""
+    """Remove a connection's AOI with its tile links, patch links and feed
+    cursors. The tiles themselves stay, so their watermarks survive if
+    another AOI returns. So do the connection's deliveries: if it gets an AOI
+    again it reads the feed from the start and updates the events it already
+    sent instead of creating them twice."""
     cur = await conn.execute(
         "DELETE FROM gnw_patches.aoi WHERE connection_id = %s", (connection_id,)
     )
@@ -314,11 +317,11 @@ async def find_patches_in_bbox(
         SELECT {_PATCH_COLS} FROM gnw_patches.patch
         WHERE dataset = %s
           AND status = ANY(%s::text[])
-          AND min_row <= %s AND max_row >= %s
-          AND min_col <= %s AND max_col >= %s
+          AND box(point(min_col, min_row), point(max_col, max_row))
+              && box(point(%s, %s), point(%s, %s))
         ORDER BY created_order
         """,
-        (dataset, list(statuses), bbox.max_row, bbox.min_row, bbox.max_col, bbox.min_col),
+        (dataset, list(statuses), bbox.min_col, bbox.min_row, bbox.max_col, bbox.max_row),
     )
 
 
@@ -543,8 +546,11 @@ async def read_changes_for_connection(
     conn: AsyncConnection, connection_id: UUID, dataset: str, *, after_seq: int,
     up_to_seq: Optional[int] = None, limit: int = 500,
 ) -> List[PatchChange]:
-    """Changes after `after_seq` for patches inside the connection's AOI, in
-    seq order. A connection never sees a patch it has no `aoi_patch` row for.
+    """Changes after `after_seq` that concern this connection, in seq order:
+    those for patches inside its AOI now, and those for patches it has
+    already delivered. The second group is what lets it resolve an event for
+    a patch that has since left its AOI. A connection never sees a patch that
+    is neither.
 
     Changes for other AOIs are skipped, so the last seq returned can trail
     the feed. To move a cursor past them, read `feed_head` first, pass it as
@@ -559,11 +565,14 @@ async def read_changes_for_connection(
               SELECT 1 FROM gnw_patches.aoi_patch ap
               JOIN gnw_patches.aoi a ON a.aoi_id = ap.aoi_id
               WHERE ap.patch_id = c.patch_id AND a.connection_id = %s
+              UNION ALL
+              SELECT 1 FROM gnw_patches.delivery d
+              WHERE d.patch_id = c.patch_id AND d.connection_id = %s
           )
         ORDER BY c.seq
         LIMIT %s
         """,
-        (dataset, after_seq, up_to_seq, up_to_seq, connection_id, limit),
+        (dataset, after_seq, up_to_seq, up_to_seq, connection_id, connection_id, limit),
     )
 
 
