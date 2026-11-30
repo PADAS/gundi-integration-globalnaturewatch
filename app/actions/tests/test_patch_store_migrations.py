@@ -2,8 +2,12 @@
 again and in parallel, and never goes backwards."""
 import asyncio
 import multiprocessing
+import pathlib
 from concurrent.futures import ProcessPoolExecutor
 
+import shutil
+
+import psycopg
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
@@ -90,12 +94,120 @@ async def test_migrations_do_not_go_backwards(store_url):
     assert await _tables(store_url) == TABLES
 
 
-def test_new_revision_follows_the_head(tmp_path, mocker):
-    # Write into a copy, so the test leaves no file in the real versions folder.
-    import shutil
+@pytest.fixture
+def scratch_migrations(tmp_path, mocker):
+    """A copy of the migrations to add revisions to, so a test leaves no file
+    in the real versions folder."""
     copy = tmp_path / "migrations"
     shutil.copytree(migrate.MIGRATIONS_DIR, copy)
     mocker.patch.object(migrate, "MIGRATIONS_DIR", copy)
+    return copy
+
+
+def _write_revision(migrations, body):
+    path = pathlib.Path(migrate.new_revision("next"))
+    text = path.read_text()
+    start = text.index("def upgrade()")
+    end = text.index("def downgrade()")
+    path.write_text(text[:start] + "def upgrade() -> None:\n" + body + "\n\n" + text[end:])
+
+
+@pytest.mark.asyncio
+async def test_a_revision_that_fails_part_way_leaves_nothing_behind(store_url, scratch_migrations):
+    _write_revision(scratch_migrations, (
+        '    run_sql("CREATE TABLE gnw_patches.half_done (id int)")\n'
+        '    raise RuntimeError("second half failed")'
+    ))
+
+    with pytest.raises(RuntimeError, match="second half failed"):
+        migrate.upgrade(store_url)
+
+    assert migrate.current(store_url) == "0001"
+    assert await _tables(store_url) == TABLES
+    # The failed run let go of the migration lock.
+    async with db.connect(store_url) as conn:
+        cur = await conn.execute("SELECT pg_try_advisory_lock(%s)", (migrate.LOCK_KEY,))
+        assert (await cur.fetchone())[0] is True
+
+
+@pytest.mark.asyncio
+async def test_a_revision_nobody_filled_in_is_not_recorded(store_url, scratch_migrations):
+    migrate.new_revision("forgotten")
+
+    with pytest.raises(ValueError, match="no SQL"):
+        migrate.upgrade(store_url)
+
+    assert migrate.current(store_url) == "0001"
+
+
+@pytest.mark.asyncio
+async def test_revision_sql_runs_as_written(store_url, scratch_migrations):
+    # A colon followed by a word would be a bind parameter to op.execute.
+    _write_revision(scratch_migrations, (
+        "    run_sql(\"\"\"CREATE TABLE gnw_patches.opening (at time DEFAULT '12:30');\n"
+        "    COMMENT ON TABLE gnw_patches.opening IS 'ratio 1:many';\"\"\")"
+    ))
+
+    migrate.upgrade(store_url)
+
+    assert migrate.current(store_url) == "0002"
+    assert "opening" in await _tables(store_url)
+
+
+@pytest.mark.asyncio
+async def test_a_migration_blocked_by_a_table_lock_fails_instead_of_queueing(
+    store_url, scratch_migrations, mocker
+):
+    mocker.patch("app.settings.GNW_PATCHES_DB_MIGRATION_LOCK_TIMEOUT", 1)
+    _write_revision(
+        scratch_migrations, '    run_sql("ALTER TABLE gnw_patches.aoi ADD COLUMN note text")')
+
+    async with db.connect(store_url) as busy:
+        await busy.execute("SELECT count(*) FROM gnw_patches.aoi")   # open transaction
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            await asyncio.get_running_loop().run_in_executor(None, migrate.upgrade, store_url)
+
+    assert migrate.current(store_url) == "0001"
+
+
+@pytest.mark.asyncio
+async def test_an_upgrade_waits_for_one_already_running(empty_db_url):
+    spawn = multiprocessing.get_context("spawn")
+    async with db.connect(empty_db_url) as running:
+        # Stand in for a run in progress by holding its lock.
+        await running.execute("SELECT pg_advisory_lock(%s)", (migrate.LOCK_KEY,))
+        await running.commit()
+        with ProcessPoolExecutor(max_workers=1, mp_context=spawn) as pool:
+            waiting = asyncio.get_running_loop().run_in_executor(
+                pool, migrate.upgrade, empty_db_url)
+            await asyncio.sleep(2)
+            assert not waiting.done()
+            assert await _tables(empty_db_url) == set()
+
+            await running.execute("SELECT pg_advisory_unlock(%s)", (migrate.LOCK_KEY,))
+            await running.commit()
+            await asyncio.wait_for(waiting, timeout=30)
+
+    assert migrate.current(empty_db_url) == migrate.head()
+
+
+@pytest.mark.asyncio
+async def test_the_command_upgrades_by_default_and_reports_failure(empty_db_url, mocker, capsys):
+    mocker.patch.object(migrate, "conninfo_from_settings", return_value=empty_db_url)
+
+    assert migrate.main([]) == 0
+    assert f"None -> {migrate.head()}" in capsys.readouterr().out
+    assert migrate.main(["current"]) == 0
+    assert f"database: {migrate.head()}" in capsys.readouterr().out
+
+    # A failure is an exception, so the process exits non-zero and the job fails.
+    mocker.patch.object(migrate, "upgrade", side_effect=RuntimeError("no database"))
+    with pytest.raises(RuntimeError):
+        migrate.main([])
+
+
+def test_new_revision_follows_the_head(scratch_migrations):
+    copy = scratch_migrations
     following = f"{int(migrate.head()) + 1:04d}"
 
     path = migrate.new_revision("Add a thing")

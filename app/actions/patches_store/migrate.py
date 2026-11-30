@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 import psycopg
-from alembic import command
+from alembic import command, op
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
@@ -26,6 +26,27 @@ from .db import conninfo_from_settings
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 SCHEMA = "gnw_patches"
+# Key of the advisory lock that makes simultaneous runs take turns. Any fixed
+# number nothing else in the database uses; this one spells "gnwpatch".
+LOCK_KEY = 0x676E777061746368
+
+
+def run_sql(sql: str) -> None:
+    """Run SQL from inside a revision, exactly as written.
+
+    It goes to the server on the driver's own cursor, without parameters, so
+    it may hold several statements, a function body, or a colon (`a[1:2]`,
+    `'12:30'`) that `op.execute` would take for a bind parameter. It joins
+    the revision's transaction. Empty SQL is refused, so a revision file
+    that was never filled in cannot be recorded as applied.
+    """
+    if not sql.strip():
+        raise ValueError("This revision has no SQL in it.")
+    cursor = op.get_bind().connection.cursor()
+    try:
+        cursor.execute(sql)
+    finally:
+        cursor.close()
 
 
 def _config() -> Config:
