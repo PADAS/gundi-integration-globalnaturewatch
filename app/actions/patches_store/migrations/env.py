@@ -7,8 +7,8 @@ connection; there is no alembic.ini.
   autogenerate is not available.
 - Alembic's version table lives in the `gnw_patches` schema, beside the
   tables it describes.
-- Each migration runs in its own transaction, so one migration's
-  `SET LOCAL` does not carry into the next.
+- Each migration runs in its own transaction, so one that fails part-way
+  leaves nothing behind.
 - A session advisory lock makes a second, simultaneous run wait for the
   first and then find nothing left to do.
 """
