@@ -5,8 +5,13 @@ every later update (`PATCH /v2/events/{id}/`). Sending them, and remembering
 the Gundi event ID per connection, is the delivery action's job.
 
 Spec: "EarthRanger mapping". Still unconfirmed and therefore conservative:
-- Polygon geometry (P0-3). `include_geometry` is off by default; until it is
-  confirmed that ER renders it, an event is a point at the seed pixel.
+- Polygon geometry (P0-3). EarthRanger accepts a polygon event, but only
+  without a point location, so an event carries one or the other, and it
+  holds a single polygon: a MultiPolygon is refused and only one feature of
+  a FeatureCollection is kept. The outline follows the pixels
+  (`patch_outline`). ER wants it wrapped in a Feature, which nothing does
+  yet, so `include_geometry` stays off by default and an event is a point
+  at the seed pixel.
 - Driver class names (P0-5). `DEFAULT_DRIVER_PRIORITY` uses the names in the
   spec's priority table; an unknown class falls back to the default priority.
 """
@@ -153,6 +158,93 @@ def patch_hull(patch: Patch, cells_per_degree: int = CELLS_PER_DEGREE) -> Option
     return {"type": "Polygon", "coordinates": [coordinates]}
 
 
+# Width of the neck left where two pixels touch only at a corner, as a
+# fraction of a pixel.
+CORNER_BRIDGE = 0.15
+
+
+def patch_outline(patch: Patch, cells_per_degree: int = CELLS_PER_DEGREE) -> Optional[dict]:
+    """Outline of the patch as one GeoJSON Polygon that follows its pixels,
+    holes included, or None for a patch with no pixels.
+
+    One polygon, because that is all an EarthRanger event holds. It is the
+    union of the pixel squares, except where pixels touch only at a corner:
+    there each side stops CORNER_BRIDGE of a pixel short of the corner,
+    leaving a thin neck through it, so diagonal neighbours stay one shape
+    and no ring touches itself or another.
+
+    A patch whose pixels are not 8-connected (an adjacency distance above 1
+    allows gaps) cannot be one such polygon and gets its convex hull.
+    """
+    cells = set(patch.pixels)
+    if not cells:
+        return None
+    # Boundary edges between pixel corners, each directed so the patch is on
+    # its left. y = -row so that north is up, as in patch_hull.
+    out: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    for row, col in cells:
+        x, top, bottom = col, -row, -(row + 1)
+        if (row + 1, col) not in cells:
+            out.setdefault((x, bottom), []).append((x + 1, bottom))
+        if (row, col + 1) not in cells:
+            out.setdefault((x + 1, bottom), []).append((x + 1, top))
+        if (row - 1, col) not in cells:
+            out.setdefault((x + 1, top), []).append((x, top))
+        if (row, col - 1) not in cells:
+            out.setdefault((x, top), []).append((x, bottom))
+    # A corner with two edges leaving it is one shared by diagonal pixels.
+    shared = {corner for corner, ends in out.items() if len(ends) == 2}
+    todo = {(a, b) for a, ends in out.items() for b in ends}
+
+    def following(a, b):
+        ends = out[b]
+        if len(ends) == 1:
+            return ends[0]
+        # At a shared corner turn right, which crosses to the other pixel.
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        right = (b[0] + dy, b[1] - dx)
+        return right if right in ends else next(e for e in ends if e != right)
+
+    rings = []
+    while todo:
+        first = a, b = min(todo)
+        ring: List[Tuple[float, float]] = []
+        while True:
+            todo.discard((a, b))
+            c = following(a, b)
+            came = (b[0] - a[0], b[1] - a[1])
+            goes = (c[0] - b[0], c[1] - b[1])
+            if came != goes:    # a corner; points along a straight run are dropped
+                if b in shared:
+                    ring.append((b[0] - CORNER_BRIDGE * came[0], b[1] - CORNER_BRIDGE * came[1]))
+                    ring.append((b[0] + CORNER_BRIDGE * goes[0], b[1] + CORNER_BRIDGE * goes[1]))
+                else:
+                    ring.append(b)
+            a, b = b, c
+            if (a, b) == first:
+                break
+        rings.append(ring)
+
+    def twice_area(ring):
+        return sum(ring[i - 1][0] * ring[i][1] - ring[i][0] * ring[i - 1][1]
+                   for i in range(len(ring)))
+
+    # Counter-clockwise rings are exteriors, clockwise ones holes.
+    exteriors = [ring for ring in rings if twice_area(ring) > 0]
+    if len(exteriors) != 1:
+        return patch_hull(patch, cells_per_degree)
+    holes = sorted((ring for ring in rings if twice_area(ring) < 0), key=twice_area)
+    # Two more digits than a pixel corner needs, for the bridge points.
+    digits = len(str(cells_per_degree)) + 2
+
+    def lon_lat(ring):
+        points = [[round(x / cells_per_degree - 180.0, digits),
+                   round(90.0 + y / cells_per_degree, digits)] for x, y in ring]
+        return points + [points[0]]
+
+    return {"type": "Polygon", "coordinates": [lon_lat(ring) for ring in exteriors + holes]}
+
+
 def event_status(patch: Patch) -> str:
     """ER state for the patch. A closed patch stays active: the disturbance
     has stopped growing, but nobody has dealt with it."""
@@ -231,9 +323,9 @@ def _changeable_fields(patch, config, driver, in_aoi_area_m2) -> dict:
     if priority is not None:
         fields["priority"] = priority
     if config.include_geometry:
-        hull = patch_hull(patch, config.cells_per_degree)
-        if hull is not None:
-            fields["geometry"] = hull
+        outline = patch_outline(patch, config.cells_per_degree)
+        if outline is not None:
+            fields["geometry"] = outline
     return fields
 
 
@@ -254,13 +346,17 @@ def create_payload(
         raise ValueError(f"Patch {patch.patch_id} has no pixels to report")
     lat, lon = cell_center(*patch.seed, config.cells_per_degree)
     recorded_at = datetime.combine(patch.first_alert, time.min, tzinfo=timezone.utc)
-    return {
+    event = {
         "event_type": config.event_type,
         "recorded_at": recorded_at.isoformat(),
-        # The seed pixel, so the event stays put while the patch grows.
-        "location": {"lat": round(lat, 5), "lon": round(lon, 5)},
         **_changeable_fields(patch, config, driver, in_aoi_area_m2),
     }
+    if "geometry" not in event:
+        # The seed pixel, so the event stays put while the patch grows. An
+        # outlined event has no point: EarthRanger refuses a location on an
+        # event whose type is a polygon, and the outline places it instead.
+        event["location"] = {"lat": round(lat, 5), "lon": round(lon, 5)}
+    return event
 
 
 def update_payload(
@@ -274,7 +370,8 @@ def update_payload(
     never a diff, so an update is safe to repeat and safe to skip.
 
     Time and location are left out on purpose: they are fixed when the event
-    is created. A patch's first alert can still move, earlier when an older
+    is created. An outlined event has no location; its outline is sent here
+    and follows the patch. A patch's first alert can still move, earlier when an older
     sighting arrives or a merge absorbs an older patch, so the event's time
     can differ from `event_details.first_alert`, which is always current.
     """

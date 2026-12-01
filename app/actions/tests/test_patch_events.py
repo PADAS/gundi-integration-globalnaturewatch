@@ -1,3 +1,4 @@
+import random
 from datetime import date
 
 import pytest
@@ -5,8 +6,8 @@ import pytest
 from app.actions.patches.core import CLOSED, MERGED, OPEN, WITHDRAWN, Patch, Pixel
 from app.actions.patches.drivers import summarise
 from app.actions.patches.events import (
-    DriverInfo, EventConfig, create_payload, event_status, patch_area_m2, patch_hull,
-    update_payload,
+    CORNER_BRIDGE, DriverInfo, EventConfig, create_payload, event_status, patch_area_m2,
+    patch_hull, patch_outline, update_payload,
 )
 from app.actions.patches.grid import cell_center, cell_index, pixel_area_m2
 
@@ -257,11 +258,12 @@ def test_a_different_grid_changes_the_whole_payload_not_part_of_it():
     event = create_payload(patch, half)
 
     lat, lon = cell_center(ROW, COL, 5_000)
-    assert event["location"] == {"lat": round(lat, 5), "lon": round(lon, 5)}
+    point = create_payload(patch, EventConfig(cells_per_degree=5_000))
+    assert point["location"] == {"lat": round(lat, 5), "lon": round(lon, 5)}
     area_ha = patch_area_m2(patch, 5_000) / 10_000
     assert event["event_details"]["area_ha"] == round(area_ha, 2)
     assert event["title"] == f"Forest disturbance, {round(area_ha, 2):g} ha"
-    assert event["geometry"] == patch_hull(patch, 5_000)
+    assert event["geometry"] == patch_outline(patch, 5_000)
 
 
 def test_area_is_latitude_corrected():
@@ -308,6 +310,104 @@ def test_hull_of_a_straight_run_has_no_redundant_points():
 def test_geometry_is_sent_only_when_enabled():
     patch = make_patch(block(2, 2))
     config = EventConfig(include_geometry=True)
-    assert create_payload(patch, config)["geometry"] == patch_hull(patch)
-    assert update_payload(patch, config)["geometry"] == patch_hull(patch)
+    assert create_payload(patch, config)["geometry"] == patch_outline(patch)
+    assert update_payload(patch, config)["geometry"] == patch_outline(patch)
     assert "geometry" not in update_payload(patch)
+
+
+def test_an_event_with_an_outline_has_no_point_location():
+    # EarthRanger refuses a location on an event whose type is a polygon:
+    # "This field is not allowed for events with polygon type."
+    patch = make_patch(block(2, 2))
+    outlined = create_payload(patch, EventConfig(include_geometry=True))
+    assert "location" not in outlined
+    assert outlined["geometry"] == patch_outline(patch)
+    assert "location" in create_payload(patch)
+
+
+def ring_area_px(ring, cells_per_degree=10_000):
+    """Signed area of a lon/lat ring in pixels: positive counter-clockwise."""
+    twice = sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(ring, ring[1:]))
+    return twice / 2 * cells_per_degree ** 2
+
+
+def outline_area_px(outline):
+    return sum(ring_area_px(ring) for ring in outline["coordinates"])
+
+
+def test_outline_of_a_rectangle_is_its_four_corners():
+    patch = make_patch(block(2, 3))
+    outline = patch_outline(patch)
+    assert outline["type"] == "Polygon"
+    (ring,) = outline["coordinates"]
+    assert ring[0] == ring[-1] and len(ring) == 5
+    assert set(map(tuple, ring)) == set(map(tuple, patch_hull(patch)["coordinates"][0]))
+
+
+def test_outline_follows_the_pixels_where_a_hull_would_fill_in():
+    # An L: three pixels down, then two more along the bottom.
+    cells = [(ROW, COL), (ROW + 1, COL), (ROW + 2, COL), (ROW + 2, COL + 1), (ROW + 2, COL + 2)]
+    patch = make_patch(cells)
+    (ring,) = patch_outline(patch)["coordinates"]
+    assert len(ring) == 7
+    assert ring_area_px(ring) == pytest.approx(5, abs=0.01)
+    assert ring_area_px(patch_hull(patch)["coordinates"][0]) > 6
+
+
+def test_outline_keeps_a_hole_as_an_inner_ring():
+    cells = [cell for cell in block(3, 3) if cell != (ROW + 1, COL + 1)]
+    outer, hole = patch_outline(make_patch(cells))["coordinates"]
+    # GeoJSON: the exterior runs counter-clockwise, a hole clockwise.
+    assert ring_area_px(outer) == pytest.approx(9, abs=0.01)
+    assert ring_area_px(hole) == pytest.approx(-1, abs=0.01)
+
+
+def test_pixels_touching_at_a_corner_are_joined_by_a_bridge():
+    # EarthRanger holds one polygon per event, and a ring may not touch
+    # itself, so the shared corner is opened into a thin neck.
+    outline = patch_outline(make_patch([(ROW, COL), (ROW + 1, COL + 1)]))
+    (ring,) = outline["coordinates"]
+    points = [tuple(p) for p in ring[:-1]]
+    # Six free corners, and the shared one passed twice as two points each.
+    assert len(set(points)) == len(points) == 10
+    assert ring_area_px(ring) == pytest.approx(2 + CORNER_BRIDGE ** 2, abs=0.01)
+
+
+def test_a_hole_touching_the_edge_at_a_corner_does_not_touch_the_outer_ring():
+    # The gap at (1, 1) meets the outside only through the corner it shares
+    # with the missing (0, 0) pixel.
+    cells = [cell for cell in block(3, 3) if cell not in ((ROW, COL), (ROW + 1, COL + 1))]
+    rings = patch_outline(make_patch(cells))["coordinates"]
+    points = [tuple(p) for ring in rings for p in ring[:-1]]
+    assert len(set(points)) == len(points)
+    assert outline_area_px({"coordinates": rings}) == pytest.approx(7, abs=0.05)
+
+
+def test_outline_of_any_connected_patch_is_one_valid_polygon():
+    rng = random.Random(7)
+    for _ in range(50):
+        cells = [(ROW, COL)]
+        while len(cells) < 40:
+            row, col = rng.choice(cells)
+            cell = (row + rng.choice((-1, 0, 1)), col + rng.choice((-1, 0, 1)))
+            if cell not in cells:
+                cells.append(cell)
+        outline = patch_outline(make_patch(cells))
+        rings = outline["coordinates"]
+        assert outline["type"] == "Polygon"
+        assert ring_area_px(rings[0]) > 0 and all(ring_area_px(r) < 0 for r in rings[1:])
+        points = [tuple(p) for ring in rings for p in ring[:-1]]
+        assert len(set(points)) == len(points)
+        # Exactly the pixels, plus at most a bridge per pixel corner.
+        assert 40 - 0.05 <= outline_area_px(outline) <= 40 + 4 * 40 * CORNER_BRIDGE ** 2 + 0.05
+
+
+def test_a_patch_in_separate_pieces_falls_back_to_the_hull():
+    # With an adjacency distance above 1 a patch can have gaps between its
+    # pixels, and one polygon cannot follow them.
+    patch = make_patch([(ROW, COL), (ROW, COL + 2)])
+    assert patch_outline(patch) == patch_hull(patch)
+
+
+def test_a_patch_with_no_pixels_has_no_outline():
+    assert patch_outline(emptied(WITHDRAWN)) is None
